@@ -1,6 +1,6 @@
 output "report_link_base_url" {
-  description = "Function URL behind the stable report links posted to Slack"
-  value       = aws_lambda_function_url.links.function_url
+  description = "API Gateway URL behind the stable report links posted to Slack"
+  value       = aws_apigatewayv2_api.links.api_endpoint
 }
 
 output "lambda_function_name" {

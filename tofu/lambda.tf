@@ -1,3 +1,16 @@
+# Everything that ends up in the zip, so any change rebuilds and redeploys it.
+locals {
+  root = "${path.module}/.."
+  source_files = concat(
+    sort(tolist(fileset(local.root, "*.py"))),
+    sort(tolist(fileset(local.root, "web/*"))),
+    ["uv.lock", "scripts/build.sh"],
+  )
+  source_hash = sha256(join("", [
+    for f in local.source_files : filesha256("${local.root}/${f}")
+  ]))
+}
+
 # ---------------------------------------------------------------------------
 # IAM execution role
 # ---------------------------------------------------------------------------
@@ -64,6 +77,7 @@ resource "aws_iam_role_policy" "runtime" {
         Action = [
           "dynamodb:GetItem",
           "dynamodb:PutItem",
+          "dynamodb:Query",
           "dynamodb:BatchWriteItem",
         ]
         Resource = aws_dynamodb_table.history.arn
@@ -90,11 +104,7 @@ resource "aws_cloudwatch_log_group" "lambda" {
 # Runs before the Lambda resource so the zip is always fresh at apply time.
 resource "null_resource" "build_zip" {
   triggers = {
-    cost_reporter  = filesha256("${path.module}/../cost_reporter.py")
-    lambda_handler = filesha256("${path.module}/../lambda_handler.py")
-    link_handler   = filesha256("${path.module}/../link_handler.py")
-    build_script   = filesha256("${path.module}/../scripts/build.sh")
-    lockfile       = filesha256("${path.module}/../uv.lock")
+    sources = local.source_hash
   }
 
   provisioner "local-exec" {
@@ -111,13 +121,7 @@ resource "aws_s3_object" "lambda_zip" {
   # Hash of the inputs that drive the build, NOT the built zip itself —
   # filemd5(zip) is unstable between plan and apply because null_resource
   # regenerates the zip during apply.
-  source_hash = sha256(join("", [
-    filesha256("${path.module}/../cost_reporter.py"),
-    filesha256("${path.module}/../lambda_handler.py"),
-    filesha256("${path.module}/../link_handler.py"),
-    filesha256("${path.module}/../uv.lock"),
-    filesha256("${path.module}/../scripts/build.sh"),
-  ]))
+  source_hash = local.source_hash
 
   depends_on = [null_resource.build_zip]
 }
@@ -127,7 +131,7 @@ resource "aws_lambda_function" "reporter" {
   role          = aws_iam_role.lambda.arn
   package_type  = "Zip"
   runtime       = "python3.12"
-  handler       = "lambda_handler.handler"
+  handler       = "router.handler"
 
   # Upload via S3 — direct API upload is capped at ~70 MB per request, which
   # polars + its Rust runtime exceeds. S3 avoids that limit.
@@ -136,11 +140,7 @@ resource "aws_lambda_function" "reporter" {
 
   # Hash of source files rather than the zip — plan never needs the zip to
   # exist; null_resource.build_zip always produces a fresh zip before apply.
-  source_code_hash = sha256(join("", [
-    filesha256("${path.module}/../cost_reporter.py"),
-    filesha256("${path.module}/../lambda_handler.py"),
-    filesha256("${path.module}/../link_handler.py"),
-  ]))
+  source_code_hash = local.source_hash
 
   memory_size = var.lambda_memory_mb
   timeout     = var.lambda_timeout_seconds
@@ -152,7 +152,7 @@ resource "aws_lambda_function" "reporter" {
       SECRETS_SSM_PARAM      = aws_ssm_parameter.secrets.name
       ENVIRONMENT            = var.environment
       PRESIGNED_URL_TTL_DAYS = "7"
-      REPORT_LINK_BASE_URL   = aws_lambda_function_url.links.function_url
+      REPORT_LINK_BASE_URL   = aws_apigatewayv2_api.links.api_endpoint
     }
   }
 

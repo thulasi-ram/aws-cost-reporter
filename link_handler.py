@@ -1,5 +1,6 @@
-"""Stable report links: a Lambda Function URL that redirects to a fresh
-presigned S3 URL on every click.
+"""Stable report links: redirect to a fresh presigned S3 URL on every click.
+
+Reached through API Gateway and router.py; see tofu/links.tf.
 
 Why this exists: a presigned URL is only valid while the credentials that
 signed it are. The reporter Lambda signs with its execution role's temporary
@@ -8,13 +9,13 @@ same day with `ExpiredToken`. This function signs a 5-minute URL at click
 time instead, so the link in Slack keeps working for as long as the report
 object exists (400-day bucket lifecycle).
 
-Link shape:  {function_url}r/{YYYY-MM-DD}?t={token}
+Link shape:  {api_url}/r/{YYYY-MM-DD}?t={token}
 `token` is an HMAC of the report key under `report_link_key` from the SSM
 bundle, so dates can't be enumerated by guessing URLs. Anything that doesn't
 verify gets the same bare 404 as a missing report.
 
-Kept dependency-free (boto3 ships with the runtime) so it deploys as its own
-tiny zip; lambda_handler imports `report_link` from here to mint links.
+Kept free of the report pipeline's imports so a click does not wait for them;
+lambda_handler imports `report_link` from here to mint links.
 
 Environment:
     S3_BUCKET          — bucket holding reports/
@@ -51,7 +52,7 @@ def link_token(secret: str, report_date: str) -> str:
 
 
 def report_link(base_url: str, secret: str, report_date: str) -> str:
-    """Stable link for a report day. `base_url` is the Function URL."""
+    """Stable link for a report day. `base_url` is the API Gateway URL."""
     return (
         f"{base_url.rstrip('/')}/r/{report_date}"
         f"?t={link_token(secret, report_date)}"

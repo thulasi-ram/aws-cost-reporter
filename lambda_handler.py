@@ -1,16 +1,25 @@
-"""AWS Lambda entrypoint for the cost reporter.
+"""The daily report run. Invoked through router.py, the Lambda entrypoint.
 
 Procedural flow:
   1. Read config from environment (set by the Tofu-provisioned Lambda)
   2. Resolve the JSON secret bundle from SSM (Slack webhook + optional LiteLLM key)
   3. Run the shared pipeline from cost_reporter.py (CE -> polars -> HTML)
-  4. Persist the report-day slice to DynamoDB (history + future trend queries)
+  4. Persist to DynamoDB: the report-day costs, plus what this report said
+     (memory.py) so tomorrow's run can follow up instead of repeating it
   5. Upload the HTML report to S3 and mint a stable link to it (see
      link_handler.py; falls back to a presigned URL if links aren't set up)
   6. Post a Slack Block Kit message (rich tables, no images) via urllib
   7. Write the run marker to DynamoDB (audit trail of last successful run)
   8. On any failure, post a short Slack error and re-raise so the CloudWatch
      alarm fires.
+
+Besides the daily run it takes two other events, which post nothing. One records
+a fact, the other changes settings (cost_context.py):
+    {"remember": {"service": "AWS Glue", "note": "Backfill until March",
+                  "account_id": "...", "until": "2027-03-31",
+                  "max_usd_per_day": 40}}
+    {"configure": {"companies": {"<account id>": "Company A"},
+                   "usd_inr": {"2026-12": 96.1}}}
 
 The pipeline is safe to re-run for the same report day: every downstream
 write (DynamoDB PutItem, S3 PutObject) overwrites, so re-invoking just
@@ -34,7 +43,7 @@ Required environment variables:
                                                   monthly budget map; enables
                                                   burn-vs-budget analysis)
 Optional:
-    REPORT_LINK_BASE_URL   — Function URL of the link redirector; with
+    REPORT_LINK_BASE_URL   — API Gateway URL in front of router.py; with
                              report_link_key, Slack gets a link that never
                              expires
     PRESIGNED_URL_TTL_DAYS — fallback presigned URL TTL, default 7. NB: the
@@ -57,22 +66,29 @@ from typing import Any
 import boto3
 import polars as pl
 
+import cost_context
+import memory
+from alerts import Alert
+from cost_context import CostContext
 from cost_reporter import (
     LOOKBACK_DAYS,
     TOP_N_SLACK,
     AccountSummary,
+    alert_title,
     build_account_summary,
-    build_commitment_summary,
+    build_alerts,
+    build_burn,
     build_cost_dataframe,
-    build_insights,
     fetch_account_map,
-    fmt_delta_pct,
-    fmt_usd,
+    load_commitments,
     maybe_generate_ai_analysis,
+    mtd_usage,
     partial_day,
     resolve_report_day,
+    short_service,
     write_report,
 )
+from cost_store import CostStore
 from link_handler import report_key as _report_key
 from link_handler import report_link
 
@@ -223,73 +239,98 @@ def _section(text: str) -> dict:
     return {"type": "section", "text": _mrkdwn(text[:_SECTION_LIMIT])}
 
 
-def _dod(a: float, b: float) -> str:
-    return fmt_delta_pct(a, b, arrow=True)
+def _usd(x: float) -> str:
+    """Whole dollars once cents stop mattering."""
+    return f"${x:,.0f}" if x >= 9.995 else f"${x:,.2f}"
 
 
-def _delta_emoji(a: float, b: float) -> str:
-    if b == 0:
-        return ":black_small_square:"
-    return ":small_red_triangle:" if a > b else ":small_red_triangle_down:"
+def _inr(x: float) -> str:
+    if x >= 1e7:
+        return f"₹{x / 1e7:.2f} Cr"
+    return f"₹{x / 1e5:.1f}L" if x >= 1e5 else f"₹{x:,.0f}"
 
 
-# Fixed-width column layout for the per-account monospace table.
-# Total width = 26 + 1 + 11 + 1 + 8 + 1 + 11 + 1 + 8 = 68 cols.
-_COL_SERVICE = 26
-_COL_USD = 11
-_COL_PCT = 8
+def _versus(day: float, ref: float) -> str:
+    """"↑12% vs $870", or just the figure when the move is under 10% or $1."""
+    if ref <= 0 or abs(day - ref) < 1 or abs(day - ref) / ref < 0.1:
+        return f"about the same as {_usd(ref)}"
+    arrow = "↑" if day > ref else "↓"
+    return f"{arrow}{abs(day - ref) / ref * 100:.0f}% vs {_usd(ref)}"
 
 
-def _pct_cell(a: float, b: float) -> str:
-    if b == 0:
-        return "—"
-    return f"{(a - b) / b * 100:+.1f}%"
-
-
-def _usd_cell(x: float) -> str:
-    return f"${x:,.2f}"
+# Fixed-width per-account table: 24 + 4 x (1 + 9) = 64 columns, which fits
+# Slack's code block without wrapping.
+_COL_SERVICE = 24
+_COL_USD = 9
 
 
 def _truncate(s: str, width: int) -> str:
     return s if len(s) <= width else s[: width - 1] + "…"
 
 
-def _table_row(service: str, day: float, day_before: float, avg_30d: float) -> str:
-    return (
-        f"{_truncate(service, _COL_SERVICE):<{_COL_SERVICE}} "
-        f"{_usd_cell(day):>{_COL_USD}} "
-        f"{_pct_cell(day, day_before):>{_COL_PCT}} "
-        f"{_usd_cell(avg_30d):>{_COL_USD}} "
-        f"{_pct_cell(day, avg_30d):>{_COL_PCT}}"
+def _table_row(name: str, *figures: str) -> str:
+    return f"{_truncate(name, _COL_SERVICE):<{_COL_SERVICE}}" + "".join(
+        f" {f:>{_COL_USD}}" for f in figures
     )
 
 
 def _account_table(s: AccountSummary) -> str:
-    day_label = f"{s.report_date:%b %d}"
-    header = (
-        f"{'Service':<{_COL_SERVICE}} "
-        f"{day_label:>{_COL_USD}} "
-        f"{'DoD':>{_COL_PCT}} "
-        f"{'30d avg':>{_COL_USD}} "
-        f"{'vs 30d':>{_COL_PCT}}"
+    week_ago = s.report_date - timedelta(days=7)
+    header = _table_row(
+        "Service", f"{s.report_date:%b %d}", f"{week_ago:%b %d}", "7d avg", "30d avg"
     )
-    width = _COL_SERVICE + 1 + _COL_USD + 1 + _COL_PCT + 1 + _COL_USD + 1 + _COL_PCT
-    rule_solid = "─" * width
-    rule_dotted = "·" * width
-    rows = [header, rule_solid]
+    rows = [header, "─" * len(header)]
     for row in s.services.head(TOP_N_SLACK).iter_rows(named=True):
-        rows.append(
-            _table_row(
-                row["service"], row["day"], row["day_before"], row["avg_30d"]
-            )
-        )
-    rows.append(rule_dotted)
-    rows.append(
-        _table_row(
-            "TOTAL", s.total_day, s.total_day_before, s.total_avg_30d
-        )
-    )
+        rows.append(_table_row(
+            short_service(row["service"]),
+            *(_usd(row[c]) for c in ("day", "week_ago", "avg_7d", "avg_30d")),
+        ))
+    rows.append("·" * len(header))
+    rows.append(_table_row(
+        "TOTAL",
+        *(_usd(v) for v in (
+            s.total_day, s.total_week_ago, s.total_avg_7d, s.total_avg_30d
+        )),
+    ))
     return "\n".join(rows)
+
+
+_ALERT_LABEL = {
+    "new": ":red_circle: *New*",
+    "early": ":large_orange_circle: *Early sign*",
+    "ongoing": ":large_yellow_circle: Ongoing",
+    "resolved": ":large_green_circle: Resolved",
+}
+
+
+def _alert_line(a: Alert, account_name: str) -> str:
+    text = f"{_ALERT_LABEL[a.kind]}  {alert_title(a)}, {account_name}: "
+    if a.kind == "resolved":
+        return text + f"{_usd(a.now)} a day after {_usd(a.peak)}"
+    if a.kind == "early":
+        return text + (
+            f"already {_usd(a.now)} on {a.since:%b %d}"
+            + (f", usually {_usd(a.was)}" if a.was >= 0.01 else "")
+        )
+    text += f"{_usd(a.now)} a day"
+    if a.was >= 0.01:
+        text += f", was {_usd(a.was)}"
+    return text + (f", since {a.since:%b %d}" if a.kind == "ongoing" else "")
+
+
+def _alerts_text(alerts: list[Alert], names: dict[str, str]) -> str:
+    """As many whole lines as fit in one Slack section."""
+    lines = [
+        _alert_line(a, names[a.account_id]) for a in alerts if a.kind != "expected"
+    ]
+    if not lines:
+        return "*What changed*\nNothing new today."
+    out = "*What changed*"
+    for n, line in enumerate(lines):
+        if len(out) + len(line) > _SECTION_LIMIT - 60:
+            return out + f"\n…and {len(lines) - n} more in the full report"
+        out += "\n" + line
+    return out
 
 
 def _rich_preformatted(text: str) -> dict:
@@ -307,98 +348,59 @@ def _rich_preformatted(text: str) -> dict:
 
 def _slack_payload(
     summaries: list[AccountSummary],
-    insights: dict[str, list[str]],
+    alerts: list[Alert],
+    month: dict,
+    context: CostContext,
     report_date: date,
     report_url: str,
     environment: str,
 ) -> dict:
-    """Build a Block Kit message with clear visual hierarchy.
-
-    Structure per message:
-      [header] [context metadata]
-      [org totals: 4 fields] [divider]
-      [insights section]     [divider]
-      For each account:
-        [header: account name] [context: account id]
-        [rich_text_preformatted: aligned monospace table — TOTAL + top services]
-      [action button: Full report]
-    """
+    """Block Kit message: totals, month, what changed, a table per account."""
     title = f"AWS Cost Report — {report_date} (UTC)"
     if environment and environment != "prod":
         title += f" [{environment}]"
 
+    day = sum(s.total_day for s in summaries)
+    fx_rate, fx_month = context.fx(report_date)
+
+    def month_field(label: str, value: float) -> dict:
+        with_gst = value * (1 + context.gst_rate)
+        return _mrkdwn(
+            f"*{label}*\n{_usd(value)} · {_inr(value * fx_rate)}\n"
+            f"_{_usd(with_gst)} · {_inr(with_gst * fx_rate)} with GST_"
+        )
+
     blocks: list[dict] = [
         {"type": "header", "text": {"type": "plain_text", "text": title}},
         {
-            "type": "context",
-            "elements": [
-                _mrkdwn(
-                    "_AmortizedCost · excludes Tax/Refund/Credit and monthly "
-                    "lump services (AWS Support)._"
-                )
-            ],
-        },
-    ]
-
-    # --- Org totals ---
-    grand_partial = sum(s.total_partial for s in summaries)
-    grand_y = sum(s.total_day for s in summaries)
-    grand_p = sum(s.total_day_before for s in summaries)
-    grand_30 = sum(s.total_avg_30d for s in summaries)
-    grand_90 = sum(s.total_avg_90d for s in summaries)
-    blocks.append(
-        {
             "type": "section",
             "fields": [
-                _mrkdwn(f"*Org total ({report_date:%b %d})*\n{fmt_usd(grand_y)}"),
                 _mrkdwn(
-                    f"*DoD* {_delta_emoji(grand_y, grand_p)}\n"
-                    f"{_dod(grand_y, grand_p)}  _was {fmt_usd(grand_p)}_"
+                    f"*{report_date:%a, %b %d}*\n{_usd(day)}\n"
+                    f"_{_versus(day, sum(s.total_week_ago for s in summaries))} last week_"
                 ),
                 _mrkdwn(
-                    f"*30d avg*\n{fmt_usd(grand_30)}  "
-                    f"_({_dod(grand_y, grand_30)})_"
+                    f"*7-day average*\n{_usd(sum(s.total_avg_7d for s in summaries))}\n"
+                    f"_30d {_usd(sum(s.total_avg_30d for s in summaries))}, "
+                    f"90d {_usd(sum(s.total_avg_90d for s in summaries))}_"
                 ),
-                _mrkdwn(f"*90d avg*\n{fmt_usd(grand_90)}"),
+                month_field(f"{report_date:%B} so far", month["mtd"]),
+                month_field(f"{report_date:%B} estimate", month["estimate"]),
             ],
-        }
-    )
-    blocks.append(
+        },
         {
             "type": "context",
-            "elements": [
-                _mrkdwn(
-                    f"_{partial_day(report_date):%b %d} so far: "
-                    f"{fmt_usd(grand_partial)} — partial (Cost Explorer lag), "
-                    "not used for comparisons; only feeds early warnings._"
-                )
-            ],
-        }
-    )
-    blocks.append(DIVIDER)
-
-    # --- Insights ---
-    noisy = [s for s in summaries if insights.get(s.account_id)]
-    if noisy:
-        blocks.append(
-            {
-                "type": "section",
-                "text": _mrkdwn(":mag: *Insights*"),
-            }
-        )
-        for s in noisy:
-            bullets = [f"• {note}" for note in insights[s.account_id][:6]]
-            blocks.append(
-                _section(f"*{s.account_name}*\n" + "\n".join(bullets))
-            )
-    else:
-        blocks.append(
-            _section(
-                ":white_check_mark: *Insights*\n"
-                "_Nothing unusual across any account._"
-            )
-        )
-    blocks.append(DIVIDER)
+            "elements": [_mrkdwn(
+                f"_{partial_day(report_date):%b %d} so far: "
+                f"{_usd(sum(s.total_partial for s in summaries))}, still filling in. "
+                f"Month figures include Support at {context.support_rate:.1%} of "
+                f"usage, ₹{fx_rate:.2f} per dollar ({fx_month})._"
+            )],
+        },
+        DIVIDER,
+        _section(_alerts_text(alerts, {s.account_id: s.account_name for s in summaries})),
+        DIVIDER,
+    ]
 
     # --- Per-account table ---
     for s in summaries:
@@ -486,8 +488,23 @@ def _post_slack_error(webhook_url: str, err: Exception, report_date: date) -> No
 # -----------------------------------------------------------------------------
 # Handler
 # -----------------------------------------------------------------------------
+def _recall(table: Any, report_date: date) -> dict:
+    """Earlier reports and facts. A report without memory beats no report."""
+    try:
+        return memory.recall(table, report_date)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not read memory; continuing without it")
+        return memory.EMPTY
+
+
 def handler(event: dict, context: object) -> dict:
     cfg = _load_config()
+    table = _DDB.Table(cfg["ddb_table"])
+    if isinstance(event, dict) and "remember" in event:
+        return {"status": "remembered", **memory.remember(table, event["remember"])}
+    if isinstance(event, dict) and "configure" in event:
+        return {"status": "configured", **cost_context.configure(table, event["configure"])}
+
     secrets = _load_secrets(cfg["ssm_param"])
     webhook_url = secrets["slack_webhook_url"]
 
@@ -541,27 +558,36 @@ def handler(event: dict, context: object) -> dict:
         )
 
         accounts = fetch_account_map()
-        df = build_cost_dataframe(start, end_exclusive)
+        store = CostStore(
+            table, refresh=isinstance(event, dict) and bool(event.get("refresh"))
+        )
+        df = store.costs(start, end_exclusive, build_cost_dataframe)
 
-        summaries: list[AccountSummary] = []
-        insights: dict[str, list[str]] = {}
-        for acct_id in sorted(accounts):
-            s = build_account_summary(df, acct_id, accounts[acct_id], report_date)
-            summaries.append(s)
-            insights[acct_id] = build_insights(s)
+        cost_ctx = cost_context.load(table)
+        recalled = _recall(table, report_date)
+
+        summaries = [
+            build_account_summary(df, acct_id, accounts[acct_id], report_date)
+            for acct_id in sorted(accounts)
+        ]
+        alerts = build_alerts(df, accounts, report_date, recalled)
 
         summaries.sort(key=lambda s: s.total_day, reverse=True)
-        commitments = build_commitment_summary(report_date, account_map=accounts)
+        burn_figures = build_burn(df, summaries, report_date, cost_ctx, store)
+        commitments = load_commitments(report_date, accounts, store)
         ai_analysis, ai_enabled = maybe_generate_ai_analysis(
-            summaries, insights, commitments, df, report_date,
+            summaries, alerts, commitments, df, report_date, cost_ctx, recalled,
+            burn_figures,
             budgets=budgets or None,
         )
         report_path = write_report(
             summaries,
-            insights,
+            alerts,
             report_date,
             out_dir,
             df,
+            cost_ctx,
+            burn_figures,
             commitments=commitments,
             ai_analysis=ai_analysis,
             ai_enabled=ai_enabled,
@@ -571,6 +597,24 @@ def handler(event: dict, context: object) -> dict:
         # Only the fully-billed report day; the partial day lands tomorrow
         # (and overwrites any partial rows older runs wrote for it).
         _persist_history(cfg["ddb_table"], df, report_date)
+
+        # --- Remember what this report said, for the next one ---
+        month = cost_ctx.month_figures(
+            mtd_usage(df, list(accounts), report_date),
+            sum(s.total_avg_7d for s in summaries),
+            report_date,
+        )
+        memory.save_report(
+            table,
+            report_date,
+            [a.to_dict() for a in alerts],
+            {
+                "day": round(sum(s.total_day for s in summaries), 2),
+                "month_to_date": round(month["mtd"], 2),
+                "month_estimate": round(month["estimate"], 2),
+            },
+            ai_analysis,
+        )
 
         # --- Upload HTML report to S3 and presign ---
         report_key = _report_key(report_date.isoformat())
@@ -591,7 +635,8 @@ def handler(event: dict, context: object) -> dict:
 
         # --- Post to Slack ---
         payload = _slack_payload(
-            summaries, insights, report_date, report_url, cfg["environment"]
+            summaries, alerts, month, cost_ctx, report_date, report_url,
+            cfg["environment"],
         )
         _post_slack(webhook_url, payload)
 

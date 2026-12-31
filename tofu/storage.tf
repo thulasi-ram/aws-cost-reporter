@@ -1,6 +1,10 @@
 # ---------------------------------------------------------------------------
-# DynamoDB — daily history (pk=account_id, sk=date#service)
-# and run markers (pk="run", sk=date) for idempotency.
+# DynamoDB, one table:
+#   pk=account_id       sk=date#service        daily cost history
+#   pk="run"            sk=date                run markers
+#   pk="costs#day|month|commitments"           costs already fetched (cost_store.py)
+#   pk="memory#report"  sk=date                what each report said
+#   pk="memory#fact"    sk=account_id#service  things people told us
 # ---------------------------------------------------------------------------
 resource "aws_dynamodb_table" "history" {
   name         = "${local.full_name}-history"

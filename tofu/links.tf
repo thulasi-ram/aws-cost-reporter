@@ -1,115 +1,52 @@
 # ---------------------------------------------------------------------------
-# Stable report links — Function URL that redirects to a fresh presigned URL.
+# Stable report links: GET /r/{date} redirects to a fresh presigned URL.
 #
 # Presigned URLs die with the credentials that signed them, and the reporter
-# signs with its role's temporary STS session (hours), so Slack links were
-# expiring the same day. This function re-signs on every click instead; see
-# link_handler.py. Its own role can only read reports/ and the secret bundle.
+# signs with its role's temporary STS session (hours), so Slack links used to
+# expire the same day. Links are re-signed on every click instead; see
+# link_handler.py.
+#
+# The reporter Lambda serves these too (router.py sends web requests to the
+# link handler and nothing else). API Gateway, rather than a Function URL,
+# because a public Function URL needs lambda:InvokeFunction granted to
+# everyone, which would let outsiders trigger reports. Here only this API can
+# invoke the function, and it has only this one route.
 # ---------------------------------------------------------------------------
-locals {
-  links_name = "${local.full_name}-links"
+resource "aws_apigatewayv2_api" "links" {
+  name          = "${local.full_name}-links"
+  protocol_type = "HTTP"
 }
 
-# Zipped outside build/: build.sh wipes that directory during apply, after
-# this archive has been produced.
-data "archive_file" "links_zip" {
-  type        = "zip"
-  source_file = "${path.module}/../link_handler.py"
-  output_path = "${path.module}/.build/links.zip"
+resource "aws_apigatewayv2_integration" "links" {
+  api_id                 = aws_apigatewayv2_api.links.id
+  integration_type       = "AWS_PROXY"
+  integration_uri        = aws_lambda_function.reporter.invoke_arn
+  payload_format_version = "2.0"
 }
 
-resource "aws_iam_role" "links" {
-  name = "${local.links_name}-exec"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "lambda.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
+# Public by design: the HMAC token in each link is the access control.
+resource "aws_apigatewayv2_route" "report" {
+  api_id    = aws_apigatewayv2_api.links.id
+  route_key = "GET /r/{date}"
+  target    = "integrations/${aws_apigatewayv2_integration.links.id}"
 }
 
-resource "aws_iam_role_policy_attachment" "links_basic" {
-  role       = aws_iam_role.links.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
-}
+resource "aws_apigatewayv2_stage" "links" {
+  api_id      = aws_apigatewayv2_api.links.id
+  name        = "$default"
+  auto_deploy = true
 
-resource "aws_iam_role_policy" "links_runtime" {
-  name = "${local.links_name}-runtime"
-  role = aws_iam_role.links.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "ReadReports"
-        Effect   = "Allow"
-        Action   = ["s3:GetObject"]
-        Resource = "arn:aws:s3:::${local.full_name}/reports/*"
-      },
-      {
-        Sid      = "SSMReadSecrets"
-        Effect   = "Allow"
-        Action   = ["ssm:GetParameter"]
-        Resource = aws_ssm_parameter.secrets.arn
-      },
-    ]
-  })
-}
-
-resource "aws_cloudwatch_log_group" "links" {
-  name              = "/aws/lambda/${local.links_name}"
-  retention_in_days = var.log_retention_days
-}
-
-resource "aws_lambda_function" "links" {
-  function_name    = local.links_name
-  role             = aws_iam_role.links.arn
-  package_type     = "Zip"
-  runtime          = "python3.12"
-  handler          = "link_handler.handler"
-  filename         = data.archive_file.links_zip.output_path
-  source_code_hash = data.archive_file.links_zip.output_base64sha256
-  memory_size      = 128
-  timeout          = 10
-
-  environment {
-    variables = {
-      S3_BUCKET         = local.full_name
-      SECRETS_SSM_PARAM = aws_ssm_parameter.secrets.name
-    }
+  # A handful of clicks a day; this caps what a scanner could cost.
+  default_route_settings {
+    throttling_rate_limit  = 5
+    throttling_burst_limit = 10
   }
-
-  depends_on = [
-    aws_iam_role_policy.links_runtime,
-    aws_cloudwatch_log_group.links,
-  ]
 }
 
-# Public by design: the HMAC token in each link is the access control, same
-# bearer model as the presigned URLs it replaces — just without the expiry.
-resource "aws_lambda_function_url" "links" {
-  function_name      = aws_lambda_function.links.function_name
-  authorization_type = "NONE"
-}
-
-resource "aws_lambda_permission" "links_url" {
-  statement_id           = "AllowPublicFunctionUrl"
-  action                 = "lambda:InvokeFunctionUrl"
-  function_name          = aws_lambda_function.links.function_name
-  principal              = "*"
-  function_url_auth_type = "NONE"
-}
-
-# AWS now also requires lambda:InvokeFunction for NONE-auth URLs. Provider
-# 5.x can't scope it with lambda:InvokedViaFunctionUrl, so it is unscoped;
-# a direct invoke gets exactly what the URL gives — nothing without a valid
-# token.
-resource "aws_lambda_permission" "links_invoke" {
-  statement_id  = "AllowPublicInvokeForFunctionUrl"
+resource "aws_lambda_permission" "links" {
+  statement_id  = "AllowReportLinks"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.links.function_name
-  principal     = "*"
+  function_name = aws_lambda_function.reporter.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.links.execution_arn}/*/*"
 }

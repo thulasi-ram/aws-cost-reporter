@@ -14,7 +14,6 @@ dependencies = [
 
 [tool.hatch.build.targets.wheel]
 include = [
-    "cost_reporter.py",
-    "lambda_handler.py",
-    "link_handler.py",
+    "/*.py",
+    "/web/*",
 ]
