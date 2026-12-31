@@ -160,6 +160,8 @@ function whatChanged() {
 const stat = (label, value, sub) =>
   `<div><div class="mut small">${label}</div><div class="big">${value}</div><div class="small">${sub}</div></div>`;
 
+const PRETAX = '<p class="mut small pretax">Daily costs and averages are pre-tax, without Support.</p>';
+
 function monthTable(x) {
   const pair = v => `<b>${money(v, 'USD')}</b> <span class="mut">${money(v, 'INR')}</span>`;
   const line = (label, v) =>
@@ -267,7 +269,7 @@ function briefPage() {
   const against = Math.abs(off) < 3 ? 'about the same as' : `${Math.abs(off)}% ${off < 0 ? 'below' : 'above'}`;
   const heading = ORG.estimate * (1 + DATA.gst_rate);
   return `<p class="mut">${fmtDate(REPORT_DAY, { weekday: 'long', month: 'long', day: 'numeric' })}</p>
-    <p class="lede">AWS cost ${money(ORG.day)}, ${against} the 30-day average. ${MONTH} is heading for ${money(heading, 'USD')} (${money(heading, 'INR')}) with GST.</p>`;
+    <p class="lede">AWS cost ${money(ORG.day)} before tax, ${against} the 30-day average. ${MONTH} is heading for ${money(ORG.estimate, 'USD')}, or ${money(heading, 'USD')} (${money(heading, 'INR')}) with GST.</p>`;
 }
 function costsPage() {
   const groups = GROUPS.map(g => {
@@ -275,14 +277,14 @@ function costsPage() {
     const cards = g.accounts.filter(a => !small.includes(a)).map(accountCard).join('');
     const few = !small.length ? '' : `<div class="card acct few"><div><h2>Small accounts</h2><div class="mut small">Under ${money(10)} a day each</div></div>
       ${small.map(a => `<a class="row" href="${accountHref(a.id)}"><span>${esc(a.name)}</span><span>${money(a.day)}</span></a>`).join('')}</div>`;
-    return `<div class="group" data-company="${esc(g.name)}"><h2>${esc(g.name)}</h2><span class="mut">${money(g.day)} a day, ${MONTH} estimate ${money(g.estimate)}</span></div>
+    return `<div class="group" data-company="${esc(g.name)}"><h2>${esc(g.name)}</h2><span class="mut">${money(g.day)} a day, ${MONTH} estimate ${money(g.estimate)} pre-tax</span></div>
       <div class="grid">${cards}${few}</div>`;
   }).join('');
   return `<div class="strip">
     ${stat(fmtDate(REPORT_DAY, { weekday: 'long', month: 'short', day: 'numeric' }), money(ORG.day), versus(ORG.day, ORG.avg30, '30d avg'))}
     ${stat('Same day last week', money(ORG.lastWeek), delta(ORG.day, ORG.lastWeek) || '<span class="mut">About the same</span>')}
     ${stat('7-day average', money(ORG.avg7), `<span class="mut">30-day ${money(ORG.avg30)}, 90-day ${money(ORG.avg_90d)}</span>`)}
-    ${monthTable(ORG)}</div>${groups}`;
+    ${monthTable(ORG)}</div>${PRETAX}${groups}`;
 }
 function accountPage(a) {
   const services = a.services.filter(s => Math.max(s.day, s.avg30, s.partial) >= 0.05);
@@ -291,7 +293,7 @@ function accountPage(a) {
     <div class="strip">
     ${stat(fmtDate(REPORT_DAY, { weekday: 'long', month: 'short', day: 'numeric' }), money(a.day), versus(a.day, a.avg30, '30d avg'))}
     ${stat('Same day last week', money(a.lastWeek), delta(a.day, a.lastWeek) || '<span class="mut">About the same</span>')}
-    ${monthTable(a)}</div>
+    ${monthTable(a)}</div>${PRETAX}
     ${chart(a.days, { w: 1180, h: 210, axis: true, avg: a.avg30, partial: a.partial, name: a.name })}
     ${daysTable([...services, { ...a, name: 'Total', full: '' }])}</div>`;
 }

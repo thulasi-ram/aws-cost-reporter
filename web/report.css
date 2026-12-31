@@ -48,6 +48,7 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 40px; max-width: 90ch;
 /* headline figures */
 .strip { display: flex; gap: 24px 52px; flex-wrap: wrap; align-items: flex-start; padding: 14px 0 30px; }
 .strip .month { margin-left: auto; }
+.pretax { margin: -16px 0 22px; }
 .month table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .month td, .month th { padding: 3px 0 3px 26px; text-align: right; font-weight: 400; white-space: nowrap; }
 .month th { color: var(--ink2); font-size: 12.5px; }

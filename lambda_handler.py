@@ -323,8 +323,8 @@ def _alerts_text(alerts: list[Alert], names: dict[str, str]) -> str:
         _alert_line(a, names[a.account_id]) for a in alerts if a.kind != "expected"
     ]
     if not lines:
-        return "*What changed*\nNothing new today."
-    out = "*What changed*"
+        return "*What changed* (pre-tax)\nNothing new today."
+    out = "*What changed* (pre-tax)"
     for n, line in enumerate(lines):
         if len(out) + len(line) > _SECTION_LIMIT - 60:
             return out + f"\n…and {len(lines) - n} more in the full report"
@@ -365,7 +365,7 @@ def _slack_payload(
     def month_field(label: str, value: float) -> dict:
         with_gst = value * (1 + context.gst_rate)
         return _mrkdwn(
-            f"*{label}*\n{_usd(value)} · {_inr(value * fx_rate)}\n"
+            f"*{label}*\n{_usd(value)} · {_inr(value * fx_rate)} pre-tax\n"
             f"_{_usd(with_gst)} · {_inr(with_gst * fx_rate)} with GST_"
         )
 
@@ -375,11 +375,11 @@ def _slack_payload(
             "type": "section",
             "fields": [
                 _mrkdwn(
-                    f"*{report_date:%a, %b %d}*\n{_usd(day)}\n"
+                    f"*{report_date:%a, %b %d}, pre-tax*\n{_usd(day)}\n"
                     f"_{_versus(day, sum(s.total_week_ago for s in summaries))} last week_"
                 ),
                 _mrkdwn(
-                    f"*7-day average*\n{_usd(sum(s.total_avg_7d for s in summaries))}\n"
+                    f"*7-day average, pre-tax*\n{_usd(sum(s.total_avg_7d for s in summaries))}\n"
                     f"_30d {_usd(sum(s.total_avg_30d for s in summaries))}, "
                     f"90d {_usd(sum(s.total_avg_90d for s in summaries))}_"
                 ),
@@ -392,6 +392,7 @@ def _slack_payload(
             "elements": [_mrkdwn(
                 f"_{partial_day(report_date):%b %d} so far: "
                 f"{_usd(sum(s.total_partial for s in summaries))}, still filling in. "
+                f"Daily costs, here and in the tables, are pre-tax without Support. "
                 f"Month figures include Support at {context.support_rate:.1%} of "
                 f"usage, ₹{fx_rate:.2f} per dollar ({fx_month})._"
             )],

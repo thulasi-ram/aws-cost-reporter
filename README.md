@@ -294,6 +294,12 @@ model, point the alias at it in LiteLLM. Nothing here needs a deploy. For local
 runs, set `LITELLM_API_KEY` and `LITELLM_BASE_URL` (and optionally
 `LITELLM_MODEL`) in the environment.
 
+Every dollar amount and percentage in the reply is checked against the data
+sent to the model (`figure_check.py`): under a company's name only that
+company's figures count, and only hourly figures may be called hourly. If some
+do not match, the model gets one more try, and lines that are still wrong are
+left out and logged. A wrong figure that equals another one gets through.
+
 ## What the Slack message contains
 
 - **Totals**: the report day against last week, the 7/30/90-day averages, and
