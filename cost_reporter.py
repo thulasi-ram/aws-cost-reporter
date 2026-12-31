@@ -2306,7 +2306,7 @@ def _render_ai_html(analysis: str | None, has_key: bool, model: str) -> str:
     return "".join(
         f'<div class="ai-analysis" data-tab="{name}" hidden>{body}'
         f'<p class="mut small">Written by <code>{html.escape(model)}</code> from '
-        "the figures in this report.</p></div>"
+        "the figures in this report. Check them in Costs before acting.</p></div>"
         for name, body in _analysis_tabs(analysis).items()
     )
 
