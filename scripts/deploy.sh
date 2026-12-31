@@ -5,8 +5,8 @@
 # Fully idempotent: safe to run on every deploy.
 #
 # Usage:
-#   PROJECT_PREFIX=treebo ./scripts/deploy.sh
-#   PROJECT_PREFIX=treebo AWS_REGION=ap-south-1 ./scripts/deploy.sh
+#   PROJECT_PREFIX=<your-prefix> ./scripts/deploy.sh
+#   PROJECT_PREFIX=<your-prefix> AWS_REGION=ap-south-1 ./scripts/deploy.sh
 set -euo pipefail
 
 PROJECT_PREFIX="${PROJECT_PREFIX:-}"
@@ -22,7 +22,7 @@ if [[ -z "$PROJECT_PREFIX" ]]; then
   echo "       that cannot be managed cleanly." >&2
   echo "" >&2
   echo "       Example:" >&2
-  echo "         PROJECT_PREFIX=treebo AWS_REGION=ap-south-1 ./scripts/deploy.sh" >&2
+  echo "         PROJECT_PREFIX=<your-prefix> AWS_REGION=ap-south-1 ./scripts/deploy.sh" >&2
   exit 1
 fi
 

@@ -64,7 +64,7 @@ uv run cost_reporter.py --date 2026-04-01 --output-dir ./out
 One command does everything — bucket bootstrap, build, tofu init, tofu apply:
 
 ```bash
-PROJECT_PREFIX=treebo AWS_REGION=ap-south-1 ./scripts/deploy.sh
+PROJECT_PREFIX=<your-prefix> AWS_REGION=ap-south-1 ./scripts/deploy.sh
 ```
 
 - `PROJECT_PREFIX` (**required**) — prepended to every resource name. AWS
@@ -115,7 +115,7 @@ aws ssm put-parameter \
 ### Subsequent deploys
 
 ```bash
-PROJECT_PREFIX=treebo AWS_REGION=ap-south-1 ./scripts/deploy.sh
+PROJECT_PREFIX=<your-prefix> AWS_REGION=ap-south-1 ./scripts/deploy.sh
 ```
 
 The `source_hash` on `aws_s3_object.lambda_zip` is keyed off the source
@@ -283,15 +283,15 @@ Goes through the LiteLLM gateway (OpenAI-compatible
 ```json
 {
   "litellm_api_key":  "sk-...",
-  "litellm_base_url": "https://litellm.treebo.cc",
+  "litellm_base_url": "https://litellm.example.com",
   "litellm_model":    "cheap"
 }
 ```
 
-Only `litellm_api_key` is required; the other two default to the values
-shown. `litellm_model` is a gateway alias, not a vendor model ID: to use another
+The key and the address are required; without both, the report has no AI
+analysis. The model defaults to `cheap`. `litellm_model` is a gateway alias, not a vendor model ID: to use another
 model, point the alias at it in LiteLLM. Nothing here needs a deploy. For local
-runs, set `LITELLM_API_KEY` (and optionally `LITELLM_BASE_URL`,
+runs, set `LITELLM_API_KEY` and `LITELLM_BASE_URL` (and optionally
 `LITELLM_MODEL`) in the environment.
 
 ## What the Slack message contains

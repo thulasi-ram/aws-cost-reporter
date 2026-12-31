@@ -33,8 +33,7 @@ Required environment variables:
     SECRETS_SSM_PARAM   — SSM SecureString name holding a JSON object:
                             slack_webhook_url    (required)
                             litellm_api_key      (optional — enables AI Analysis)
-                            litellm_base_url     (optional — default
-                                                  https://litellm.treebo.cc)
+                            litellm_base_url     (required for AI Analysis)
                             litellm_model        (optional — gateway alias,
                                                   default "cheap")
                             report_link_key      (optional — HMAC key for

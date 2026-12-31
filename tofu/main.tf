@@ -3,7 +3,7 @@ terraform {
 
   backend "s3" {
     # bucket is supplied at init time so it can follow full_name (prefix + project name).
-    # tofu init -backend-config="bucket=treebo-aws-cost-reporter-prod"
+    # tofu init -backend-config="bucket=<your-prefix>-aws-cost-reporter-prod"
     key     = "tofu/terraform.tfstate"
     region  = "us-east-1"
     encrypt = true
@@ -81,7 +81,7 @@ variable "project_prefix" {
 
   validation {
     condition     = length(var.project_prefix) > 0 && !startswith(lower(var.project_prefix), "aws")
-    error_message = "project_prefix must be set and must not start with 'aws' (AWS reserves that namespace). Example: -var=project_prefix=treebo"
+    error_message = "project_prefix must be set and must not start with 'aws' (AWS reserves that namespace). Example: -var=project_prefix=acme"
   }
 }
 

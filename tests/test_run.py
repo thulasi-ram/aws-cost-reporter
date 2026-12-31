@@ -38,7 +38,7 @@ def run(monkeypatch):
             AttributeDefinitions=[{"AttributeName": k, "AttributeType": "S"} for k in ("pk", "sk")])
         boto3.client("ssm").put_parameter(Name=PARAM, Type="SecureString", Value=json.dumps({
             "slack_webhook_url": "https://example.invalid/x", "report_link_key": "k",
-            "litellm_api_key": "sk-test"}))
+            "litellm_api_key": "sk-test", "litellm_base_url": "https://gateway.invalid"}))
         for k, v in {"S3_BUCKET": BUCKET, "DYNAMODB_TABLE": TABLE, "SECRETS_SSM_PARAM": PARAM,
                      "REPORT_LINK_BASE_URL": "https://api.example"}.items():
             monkeypatch.setenv(k, v)
